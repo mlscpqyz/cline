@@ -133,6 +133,57 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
+// Answers initialize, then sends server-initiated requests while a tools/call
+// is in flight: a ping with a string id, and a sampling request that reuses the
+// id of the pending tools/call (JSON-RPC ids are per sender). Everything the
+// client sends back without a method is recorded for the test to inspect.
+const SERVER_REQUESTS_SERVER_SCRIPT = `
+const fs = require("node:fs");
+const recordFile = process.env.FAKE_MCP_RECORD_FILE;
+let buffer = "";
+function write(payload) {
+	process.stdout.write(JSON.stringify(payload) + "\\n");
+}
+process.stdin.on("data", (chunk) => {
+	buffer += chunk.toString("utf8");
+	let idx;
+	while ((idx = buffer.indexOf("\\n")) >= 0) {
+		const line = buffer.slice(0, idx).trim();
+		buffer = buffer.slice(idx + 1);
+		if (!line) continue;
+		let msg;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (msg.method === "initialize") {
+			write({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: {
+					protocolVersion: "2024-11-05",
+					capabilities: {},
+					serverInfo: { name: "fake", version: "0.0.0" },
+				},
+			});
+			continue;
+		}
+		if (msg.method === "tools/call") {
+			write({ jsonrpc: "2.0", id: "ping-1", method: "ping" });
+			write({ jsonrpc: "2.0", id: msg.id, method: "sampling/createMessage", params: {} });
+			setTimeout(() => {
+				write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "done" }] } });
+			}, 150);
+			continue;
+		}
+		if (msg.id !== undefined && msg.method === undefined && recordFile) {
+			fs.appendFileSync(recordFile, JSON.stringify(msg) + "\\n");
+		}
+	}
+});
+`;
+
 // Answers initialize normally, then crashes (exit code 3) the moment a
 // tools/call request starts arriving -- without draining stdin. A request body larger than the
 // pipe buffer is then still partly queued on the client side when the reader
@@ -251,6 +302,11 @@ beforeAll(() => {
 		NEWLINE_REJECTING_SERVER_SCRIPT,
 		"utf8",
 	);
+	writeFileSync(
+		join(tempRoot, "server-requests-server.js"),
+		SERVER_REQUESTS_SERVER_SCRIPT,
+		"utf8",
+	);
 });
 
 afterAll(() => {
@@ -266,6 +322,7 @@ function fakeServerRegistration(options: {
 	exitAfterCloseMs?: number;
 	ignoreSigterm?: boolean;
 	tools?: unknown[];
+	recordFile?: string;
 }): McpServerRegistration {
 	return {
 		name: "fake-server",
@@ -295,6 +352,9 @@ function fakeServerRegistration(options: {
 							FAKE_MCP_EXIT_AFTER_CLOSE_MS: String(options.exitAfterCloseMs),
 						}),
 				...(options.ignoreSigterm ? { FAKE_MCP_IGNORE_SIGTERM: "1" } : {}),
+				...(options.recordFile === undefined
+					? {}
+					: { FAKE_MCP_RECORD_FILE: options.recordFile }),
 			},
 		},
 		...(options.timeoutSeconds === undefined
@@ -825,6 +885,54 @@ describe("mcp client stdin failures", () => {
 			30_000,
 		);
 	}
+
+	it("answers server-initiated requests without settling a tools/call that shares their id", async () => {
+		const recordFile = join(tempRoot, "server-requests.jsonl");
+		rmSync(recordFile, { force: true });
+		const client = await createDefaultMcpServerClientFactory()(
+			fakeServerRegistration({
+				delayMs: 0,
+				script: "server-requests-server.js",
+				recordFile,
+			}),
+		);
+		try {
+			await client.connect();
+			// The sampling request reuses this call's id, so a client that treats
+			// every numeric id as a response settles the call with the request body.
+			await expect(
+				client.callTool({ name: "anything", arguments: {} }),
+			).resolves.toEqual({ content: [{ type: "text", text: "done" }] });
+
+			const readResponses = (): unknown[] =>
+				existsSync(recordFile)
+					? readFileSync(recordFile, "utf8")
+							.split("\n")
+							.filter((line) => line.trim().length > 0)
+							.map((line) => JSON.parse(line))
+					: [];
+			await waitFor(() => readResponses().length >= 2, 5_000);
+			const responses = readResponses();
+			// A ping must be answered promptly with an empty result.
+			expect(responses).toContainEqual({
+				jsonrpc: "2.0",
+				id: "ping-1",
+				result: {},
+			});
+			// Anything the client cannot serve is refused, not ignored.
+			expect(
+				responses.find(
+					(response) => (response as { error?: unknown }).error !== undefined,
+				),
+			).toMatchObject({
+				jsonrpc: "2.0",
+				id: expect.any(Number),
+				error: { code: -32601 },
+			});
+		} finally {
+			await client.disconnect();
+		}
+	}, 30_000);
 
 	it.skipIf(process.platform === "win32")(
 		"still reports the server's own exit code when it exits shortly after closing stdin",

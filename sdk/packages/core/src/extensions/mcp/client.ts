@@ -44,8 +44,11 @@ type JsonRpcRequest = {
 
 type JsonRpcMessage = {
 	jsonrpc?: "2.0";
-	id?: number;
+	// JSON-RPC ids are per sender and may be either kind; a server request can
+	// reuse the id of a request of ours that is still in flight.
+	id?: number | string;
 	method?: string;
+	params?: Record<string, unknown>;
 	result?: unknown;
 	error?: {
 		code?: number;
@@ -555,6 +558,13 @@ class StdioMcpClient implements McpServerClient {
 
 			for (const messageText of messages) {
 				const message = JSON.parse(messageText) as JsonRpcMessage;
+				if (message.method !== undefined) {
+					// A request (or notification) from the server. Its id lives in
+					// the server's own id space, so it must never settle one of our
+					// pending requests, even when the numbers collide.
+					this.handleServerMessage(message);
+					continue;
+				}
 				if (typeof message.id !== "number") {
 					continue;
 				}
@@ -576,12 +586,48 @@ class StdioMcpClient implements McpServerClient {
 		}
 	}
 
+	/**
+	 * Answers a message the server initiated. A `ping` must be acknowledged
+	 * promptly with an empty result, and any request the client cannot serve is
+	 * refused with the JSON-RPC "Method not found" error, so the server is not
+	 * left waiting for a reply until its own timeout. Notifications carry no id
+	 * and need no answer.
+	 */
+	private handleServerMessage(message: JsonRpcMessage): void {
+		if (message.id === undefined) {
+			return;
+		}
+		this.writeMessage(
+			message.method === "ping"
+				? { jsonrpc: "2.0", id: message.id, result: {} }
+				: {
+						jsonrpc: "2.0",
+						id: message.id,
+						error: {
+							code: -32601,
+							message: `Method not found: ${message.method}`,
+						},
+					},
+		);
+	}
+
+	private writeMessage(message: Record<string, unknown>): void {
+		const child = this.process;
+		if (!child?.stdin.writable) {
+			return;
+		}
+		child.stdin.write(
+			this.protocolMode === "framed"
+				? encodeFramedMessage(message)
+				: encodeNewlineMessage(message),
+		);
+	}
+
 	private handleProtocolFailure(error: unknown): void {
 		const child = this.process;
 		if (!child) {
 			return;
 		}
-
 		this.connected = false;
 		this.process = undefined;
 		const stderrSuffix = this.stderrBuffer.trim()
@@ -690,20 +736,11 @@ class StdioMcpClient implements McpServerClient {
 	}
 
 	private notify(method: string, params?: Record<string, unknown>): void {
-		const child = this.process;
-		if (!child?.stdin.writable) {
-			return;
-		}
-		const payload = {
-			jsonrpc: "2.0" as const,
+		this.writeMessage({
+			jsonrpc: "2.0",
 			method,
 			...(params ? { params } : {}),
-		};
-		child.stdin.write(
-			this.protocolMode === "framed"
-				? encodeFramedMessage(payload)
-				: encodeNewlineMessage(payload),
-		);
+		});
 	}
 
 	private failAllPending(error: Error): void {
